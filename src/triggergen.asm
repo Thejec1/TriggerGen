@@ -17,6 +17,12 @@ extern FlushFileBuffers
 extern MoveFileExW
 extern CreateDirectoryW
 extern GetEnvironmentVariableW
+extern LoadLibraryW
+extern FreeLibrary
+extern GlobalAlloc
+extern GlobalLock
+extern GlobalUnlock
+extern GlobalFree
 extern ExitProcess
 
 extern RegisterClassExW
@@ -38,6 +44,11 @@ extern GetKeyboardLayout
 extern GetKeyState
 extern GetForegroundWindow
 extern GetWindowThreadProcessId
+extern RegisterClipboardFormatW
+extern OpenClipboard
+extern EmptyClipboard
+extern SetClipboardData
+extern CloseClipboard
 extern SendInput
 extern SendMessageW
 extern GetWindowTextW
@@ -59,8 +70,10 @@ extern Shell_NotifyIconW
 %define TYPED_CAPACITY      128
 %define TRIGGER_BYTES       ((MAX_TRIGGER_CHARS + 1) * 2)
 %define REPL_BYTES          ((MAX_REPL_CHARS + 1) * 2)
+%define STYLE_BYTES         (MAX_REPL_CHARS + 1)
 %define INPUT_SIZE          40
 %define MAX_INPUTS          ((MAX_TRIGGER_CHARS + MAX_REPL_CHARS) * 2)
+%define RTF_CAPACITY        32768
 
 %define WM_CREATE           0x0001
 %define WM_DESTROY          0x0002
@@ -135,6 +148,15 @@ extern Shell_NotifyIconW
 %define LB_GETCURSEL        0x0188
 %define LBN_SELCHANGE       1
 %define EM_SETLIMITTEXT     0x00C5
+%define EM_SETSEL           0x00B1
+%define EM_GETCHARFORMAT    0x043A
+%define EM_SETCHARFORMAT    0x0444
+%define SCF_SELECTION       0x0001
+%define SCF_ALL             0x0004
+%define CFM_BOLD            0x00000001
+%define CFM_ITALIC          0x00000002
+%define CFM_UNDERLINE       0x00000004
+%define CFM_STYLES          (CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE)
 
 %define ID_LIST             1000
 %define ID_TRIGGER          1001
@@ -168,6 +190,8 @@ extern Shell_NotifyIconW
 %define INPUT_KEYBOARD      1
 %define KEYEVENTF_KEYUP     2
 %define KEYEVENTF_UNICODE   4
+%define CF_UNICODETEXT      13
+%define GMEM_MOVEABLE       2
 
 %define MB_OK               0
 %define MB_ICONERROR        0x10
@@ -185,8 +209,11 @@ tray_exit_text:         dw 'E','x','i','t',0
 
 static_class:           dw 'S','T','A','T','I','C',0
 edit_class:             dw 'E','D','I','T',0
+rich_edit_class:        dw 'R','I','C','H','E','D','I','T','5','0','W',0
 listbox_class:          dw 'L','I','S','T','B','O','X',0
 button_class:           dw 'B','U','T','T','O','N',0
+msftedit_dll:           dw 'M','s','f','t','e','d','i','t','.','d','l','l',0
+rtf_format_name:        dw 'R','i','c','h',' ','T','e','x','t',' ','F','o','r','m','a','t',0
 trigger_label:          dw 'T','r','i','g','g','e','r',':',0
 replacement_label:      dw 'R','e','p','l','a','c','e','m','e','n','t',':',0
 new_text:               dw 'N','e','w',0
@@ -206,25 +233,40 @@ trigger_required:       dw 'E','n','t','e','r',' ','a',' ','t','r','i','g','g','
 duplicate_trigger:      dw 'T','h','a','t',' ','t','r','i','g','g','e','r',' ','a','l','r','e','a','d','y',' ','e','x','i','s','t','s','.',0
 too_many_triggers:      dw 'T','h','e',' ','l','i','m','i','t',' ','o','f',' ','3','2',' ','t','r','i','g','g','e','r','s',' ','h','a','s',' ','b','e','e','n',' ','r','e','a','c','h','e','d','.',0
 save_error:             dw 'T','h','e',' ','t','r','i','g','g','e','r',' ','f','i','l','e',' ','c','o','u','l','d',' ','n','o','t',' ','b','e',' ','s','a','v','e','d','.',0
+clipboard_error:        dw 'T','h','e',' ','r','e','p','l','a','c','e','m','e','n','t',' ','c','o','u','l','d',' ','n','o','t',' ','b','e',' ','c','o','p','i','e','d',' ','t','o',' ','t','h','e',' ','c','l','i','p','b','o','a','r','d','.',0
+
+rtf_prefix:             db '{\rtf1\ansi\deff0 ',0
+rtf_suffix:             db '}',0
+rtf_b_on:               db '\b ',0
+rtf_b_off:              db '\b0 ',0
+rtf_i_on:               db '\i ',0
+rtf_i_off:              db '\i0 ',0
+rtf_u_on:               db '\ul ',0
+rtf_u_off:              db '\ul0 ',0
+rtf_par:                db '\par ',0
+rtf_tab:                db '\tab ',0
 
 align 16
 config_blob:
 config_magic:           dd 0x31475254              ; "TGR1"
-config_version:         dd 1
+config_version:         dd 2
 config_count:           dd 0
 config_reserved:        dd 0
 trigger_lengths:        times MAX_TRIGGERS dd 0
 replacement_lengths:    times MAX_TRIGGERS dd 0
 trigger_texts:          times MAX_TRIGGERS * (MAX_TRIGGER_CHARS + 1) dw 0
 replacement_texts:      times MAX_TRIGGERS * (MAX_REPL_CHARS + 1) dw 0
+style_bytes:            times MAX_TRIGGERS * STYLE_BYTES db 0
 config_end:
 
+%define OLD_CONFIG_SIZE (style_bytes - config_blob)
 %define CONFIG_SIZE (config_end - config_blob)
 
 section .bss
 align 16
 hinstance:              resq 1
 hmutex:                 resq 1
+hrichedit:              resq 1
 hwnd_main:              resq 1
 hwnd_list:              resq 1
 hwnd_trigger:           resq 1
@@ -237,6 +279,8 @@ current_selection:      resd 1
 is_injecting:           resd 1
 typed_length:           resd 1
 bytes_transferred:      resd 1
+rtf_clipboard_format:   resd 1
+rtf_length:             resd 1
 
 wc:                     resb 80
 msg:                    resb 48
@@ -248,6 +292,9 @@ temp_path:              resw 1024
 typed_buffer:           resw TYPED_CAPACITY
 trigger_temp:           resw MAX_TRIGGER_CHARS + 1
 replacement_temp:       resw MAX_REPL_CHARS + 1
+style_temp:             resb STYLE_BYTES
+char_format:            resb 92
+rtf_buffer:             resb RTF_CAPACITY
 input_buffer:           resb MAX_INPUTS * INPUT_SIZE
 key_state:              resb 256
 config_backup:          resb CONFIG_SIZE
@@ -295,6 +342,16 @@ WinMainCRTStartup:
     call ExitProcess
 
 .not_running:
+    lea rcx, [msftedit_dll]
+    call LoadLibraryW
+    mov [hrichedit], rax
+    test rax, rax
+    jz .fatal_exit
+    lea rcx, [rtf_format_name]
+    call RegisterClipboardFormatW
+    mov [rtf_clipboard_format], eax
+    test eax, eax
+    jz .fatal_exit
     call init_paths
     call load_config
     call initialize_key_state
@@ -404,6 +461,11 @@ WinMainCRTStartup:
 .no_unhook:
     call tray_delete
 .fatal_exit:
+    mov rcx, [hrichedit]
+    test rcx, rcx
+    jz .no_free_richedit
+    call FreeLibrary
+.no_free_richedit:
     mov rcx, [hmutex]
     test rcx, rcx
     jz .exit
@@ -596,7 +658,7 @@ create_editor_controls:
     call CreateWindowExW
 
     xor ecx, ecx
-    lea rdx, [edit_class]
+    lea rdx, [rich_edit_class]
     xor r8d, r8d
     mov r9d, WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
     mov qword [rsp + 32], 207
@@ -713,6 +775,7 @@ refresh_list:
     mov rcx, [hwnd_replacement]
     lea rdx, [empty_text]
     call SetWindowTextW
+    call reset_replacement_format
     add rsp, 40
     pop r12
     pop rbp
@@ -734,6 +797,7 @@ new_entry:
     mov rcx, [hwnd_replacement]
     lea rdx, [empty_text]
     call SetWindowTextW
+    call reset_replacement_format
     leave
     ret
 
@@ -765,9 +829,134 @@ load_selected:
     add rdx, rax
     mov rcx, [hwnd_replacement]
     call SetWindowTextW
+    mov ecx, r12d
+    call apply_replacement_styles
 .done:
     add rsp, 40
     pop r12
+    pop rbp
+    ret
+
+; ecx = replacement length, writes one style bitmask per UTF-16 code unit.
+capture_replacement_styles:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push rdi
+    sub rsp, 40
+    mov r12d, ecx
+    xor r13d, r13d
+.loop:
+    cmp r13d, r12d
+    jae .done
+    mov rcx, [hwnd_replacement]
+    mov edx, EM_SETSEL
+    mov r8d, r13d
+    mov r9d, r13d
+    inc r9d
+    call SendMessageW
+    lea rdi, [char_format]
+    xor eax, eax
+    mov ecx, 23
+    rep stosd
+    mov dword [char_format], 92
+    mov rcx, [hwnd_replacement]
+    mov edx, EM_GETCHARFORMAT
+    mov r8d, SCF_SELECTION
+    lea r9, [char_format]
+    call SendMessageW
+    mov eax, [char_format + 8]
+    and eax, CFM_STYLES
+    lea rdx, [style_temp]
+    mov [rdx + r13], al
+    inc r13d
+    jmp .loop
+.done:
+    mov rcx, [hwnd_replacement]
+    mov edx, EM_SETSEL
+    xor r8d, r8d
+    xor r9d, r9d
+    call SendMessageW
+    add rsp, 40
+    pop rdi
+    pop r13
+    pop r12
+    pop rbp
+    ret
+
+; ecx = trigger index
+apply_replacement_styles:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    push rdi
+    sub rsp, 32
+    mov r12d, ecx
+    lea rax, [replacement_lengths]
+    mov r13d, [rax + r12 * 4]
+    imul rax, r12, STYLE_BYTES
+    lea r14, [style_bytes]
+    add r14, rax
+    xor r12d, r12d
+.loop:
+    cmp r12d, r13d
+    jae .done
+    mov rcx, [hwnd_replacement]
+    mov edx, EM_SETSEL
+    mov r8d, r12d
+    mov r9d, r12d
+    inc r9d
+    call SendMessageW
+    lea rdi, [char_format]
+    xor eax, eax
+    mov ecx, 23
+    rep stosd
+    mov dword [char_format], 92
+    mov dword [char_format + 4], CFM_STYLES
+    movzx eax, byte [r14 + r12]
+    mov [char_format + 8], eax
+    mov rcx, [hwnd_replacement]
+    mov edx, EM_SETCHARFORMAT
+    mov r8d, SCF_SELECTION
+    lea r9, [char_format]
+    call SendMessageW
+    inc r12d
+    jmp .loop
+.done:
+    mov rcx, [hwnd_replacement]
+    mov edx, EM_SETSEL
+    xor r8d, r8d
+    xor r9d, r9d
+    call SendMessageW
+    add rsp, 32
+    pop rdi
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
+
+reset_replacement_format:
+    push rbp
+    mov rbp, rsp
+    push rdi
+    sub rsp, 40
+    lea rdi, [char_format]
+    xor eax, eax
+    mov ecx, 23
+    rep stosd
+    mov dword [char_format], 92
+    mov dword [char_format + 4], CFM_STYLES
+    mov rcx, [hwnd_replacement]
+    mov edx, EM_SETCHARFORMAT
+    mov r8d, SCF_ALL
+    lea r9, [char_format]
+    call SendMessageW
+    add rsp, 40
+    pop rdi
     pop rbp
     ret
 
@@ -798,6 +987,8 @@ save_entry:
     mov r8d, MAX_REPL_CHARS + 1
     call GetWindowTextW
     mov r14d, eax
+    mov ecx, r14d
+    call capture_replacement_styles
 
     mov ecx, [current_selection]
     call is_duplicate
@@ -856,6 +1047,18 @@ save_entry:
     inc ecx
     rep movsw
 
+    imul rax, r12, STYLE_BYTES
+    lea rdi, [style_bytes]
+    add rdi, rax
+    mov r15, rdi
+    xor eax, eax
+    mov ecx, STYLE_BYTES
+    rep stosb
+    mov rdi, r15
+    lea rsi, [style_temp]
+    mov ecx, r14d
+    rep movsb
+
     call save_config
     test eax, eax
     jnz .refresh
@@ -895,6 +1098,9 @@ is_duplicate:
     push rdi
     sub rsp, 40
     mov r14d, ecx
+    call set_clipboard_for_trigger
+    test eax, eax
+    jz .failure
     xor r12d, r12d
 .loop:
     cmp r12d, [config_count]
@@ -971,6 +1177,14 @@ delete_entry:
     lea rsi, [rdi + REPL_BYTES]
     mov ecx, MAX_REPL_CHARS + 1
     rep movsw
+
+    mov eax, r13d
+    imul rax, STYLE_BYTES
+    lea rdi, [style_bytes]
+    add rdi, rax
+    lea rsi, [rdi + STYLE_BYTES]
+    mov ecx, STYLE_BYTES
+    rep movsb
     inc r13d
     jmp .shift
 
@@ -994,6 +1208,13 @@ delete_entry:
     xor eax, eax
     mov ecx, MAX_REPL_CHARS + 1
     rep stosw
+    mov eax, [config_count]
+    imul rdx, rax, STYLE_BYTES
+    lea rdi, [style_bytes]
+    add rdi, rdx
+    xor eax, eax
+    mov ecx, STYLE_BYTES
+    rep stosb
     call save_config
     test eax, eax
     jnz .refresh
@@ -1489,6 +1710,297 @@ find_matching_trigger:
     pop rbp
     ret
 
+; ecx = trigger index, builds a NUL-terminated RTF document.
+build_rtf:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rsi
+    push rdi
+    sub rsp, 40
+    mov r12d, ecx
+    lea rax, [replacement_lengths]
+    mov r13d, [rax + r12 * 4]
+    imul rax, r12, REPL_BYTES
+    lea r14, [replacement_texts]
+    add r14, rax
+    imul rax, r12, STYLE_BYTES
+    lea r15, [style_bytes]
+    add r15, rax
+    lea rdi, [rtf_buffer]
+    lea rsi, [rtf_prefix]
+    call copy_ascii_fragment
+    xor ebx, ebx
+.character:
+    test r13d, r13d
+    jz .finish
+    movzx r12d, byte [r15]
+    mov eax, r12d
+    xor eax, ebx
+    test eax, CFM_BOLD
+    jz .italic_change
+    test r12d, CFM_BOLD
+    jz .bold_off
+    lea rsi, [rtf_b_on]
+    jmp .copy_bold
+.bold_off:
+    lea rsi, [rtf_b_off]
+.copy_bold:
+    call copy_ascii_fragment
+.italic_change:
+    mov eax, r12d
+    xor eax, ebx
+    test eax, CFM_ITALIC
+    jz .underline_change
+    test r12d, CFM_ITALIC
+    jz .italic_off
+    lea rsi, [rtf_i_on]
+    jmp .copy_italic
+.italic_off:
+    lea rsi, [rtf_i_off]
+.copy_italic:
+    call copy_ascii_fragment
+.underline_change:
+    mov eax, r12d
+    xor eax, ebx
+    test eax, CFM_UNDERLINE
+    jz .style_ready
+    test r12d, CFM_UNDERLINE
+    jz .underline_off
+    lea rsi, [rtf_u_on]
+    jmp .copy_underline
+.underline_off:
+    lea rsi, [rtf_u_off]
+.copy_underline:
+    call copy_ascii_fragment
+.style_ready:
+    mov ebx, r12d
+    movzx eax, word [r14]
+    cmp eax, 13
+    je .carriage_return
+    cmp eax, 10
+    je .paragraph
+    cmp eax, 9
+    je .tab
+    cmp eax, 0x20
+    jb .unicode
+    cmp eax, 0x7E
+    ja .unicode
+    cmp eax, '\'
+    je .escaped_ascii
+    cmp eax, '{'
+    je .escaped_ascii
+    cmp eax, '}'
+    je .escaped_ascii
+    stosb
+    jmp .next_character
+.escaped_ascii:
+    mov byte [rdi], '\'
+    inc rdi
+    stosb
+    jmp .next_character
+.carriage_return:
+    cmp r13d, 1
+    jbe .paragraph
+    cmp word [r14 + 2], 10
+    jne .paragraph
+    add r14, 2
+    inc r15
+    dec r13d
+.paragraph:
+    lea rsi, [rtf_par]
+    call copy_ascii_fragment
+    jmp .next_character
+.tab:
+    lea rsi, [rtf_tab]
+    call copy_ascii_fragment
+    jmp .next_character
+.unicode:
+    mov byte [rdi], '\'
+    mov byte [rdi + 1], 'u'
+    add rdi, 2
+    call append_signed_unicode
+    mov byte [rdi], '?'
+    inc rdi
+.next_character:
+    add r14, 2
+    inc r15
+    dec r13d
+    jmp .character
+.finish:
+    lea rsi, [rtf_suffix]
+    call copy_ascii_fragment
+    mov byte [rdi], 0
+    inc rdi
+    lea rax, [rtf_buffer]
+    sub rdi, rax
+    mov [rtf_length], edi
+    mov eax, 1
+    add rsp, 40
+    pop rdi
+    pop rsi
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; Copies a NUL-terminated ASCII fragment from rsi to rdi, excluding the NUL.
+copy_ascii_fragment:
+.copy:
+    lodsb
+    test al, al
+    jz .done
+    stosb
+    jmp .copy
+.done:
+    ret
+
+; Appends the signed decimal representation of UTF-16 code unit ax.
+append_signed_unicode:
+    push rbx
+    movsx eax, ax
+    test eax, eax
+    jns .positive
+    mov byte [rdi], '-'
+    inc rdi
+    neg eax
+.positive:
+    mov ebx, 10
+    xor ecx, ecx
+.convert:
+    xor edx, edx
+    div ebx
+    push rdx
+    inc ecx
+    test eax, eax
+    jnz .convert
+.write:
+    pop rdx
+    add dl, '0'
+    mov [rdi], dl
+    inc rdi
+    loop .write
+    pop rbx
+    ret
+
+; ecx = trigger index, replaces the clipboard with RTF and Unicode text.
+set_clipboard_for_trigger:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    push r15
+    push rsi
+    push rdi
+    sub rsp, 32
+    mov dword [rbp - 52], 0
+    mov r14d, ecx
+    xor r12d, r12d
+    xor r13d, r13d
+    xor r15d, r15d
+    mov ecx, r14d
+    call build_rtf
+    test eax, eax
+    jz .cleanup
+
+    lea rax, [replacement_lengths]
+    mov eax, [rax + r14 * 4]
+    inc eax
+    shl eax, 1
+    mov ecx, GMEM_MOVEABLE
+    mov edx, eax
+    call GlobalAlloc
+    mov r12, rax
+    test rax, rax
+    jz .cleanup
+    mov rcx, r12
+    call GlobalLock
+    test rax, rax
+    jz .cleanup
+    mov rdi, rax
+    imul rax, r14, REPL_BYTES
+    lea rsi, [replacement_texts]
+    add rsi, rax
+    lea rax, [replacement_lengths]
+    mov ecx, [rax + r14 * 4]
+    inc ecx
+    rep movsw
+    mov rcx, r12
+    call GlobalUnlock
+
+    mov ecx, GMEM_MOVEABLE
+    mov edx, [rtf_length]
+    call GlobalAlloc
+    mov r13, rax
+    test rax, rax
+    jz .cleanup
+    mov rcx, r13
+    call GlobalLock
+    test rax, rax
+    jz .cleanup
+    mov rdi, rax
+    lea rsi, [rtf_buffer]
+    mov ecx, [rtf_length]
+    rep movsb
+    mov rcx, r13
+    call GlobalUnlock
+
+    mov rcx, [hwnd_main]
+    call OpenClipboard
+    test eax, eax
+    jz .cleanup
+    mov r15d, 1
+    call EmptyClipboard
+    test eax, eax
+    jz .cleanup
+    mov ecx, CF_UNICODETEXT
+    mov rdx, r12
+    call SetClipboardData
+    test rax, rax
+    jz .cleanup
+    xor r12d, r12d
+    mov ecx, [rtf_clipboard_format]
+    mov rdx, r13
+    call SetClipboardData
+    test rax, rax
+    jz .plain_text_ready
+    xor r13d, r13d
+.plain_text_ready:
+    mov dword [rbp - 52], 1
+.cleanup:
+    test r15d, r15d
+    jz .free_rtf
+    call CloseClipboard
+.free_rtf:
+    test r13, r13
+    jz .free_unicode
+    mov rcx, r13
+    call GlobalFree
+.free_unicode:
+    test r12, r12
+    jz .result
+    mov rcx, r12
+    call GlobalFree
+.result:
+    mov eax, [rbp - 52]
+    add rsp, 32
+    pop rdi
+    pop rsi
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
+
 ; ecx = trigger index
 expand_trigger:
     push rbp
@@ -1557,37 +2069,36 @@ expand_trigger:
     jmp .backspaces
 
 .replacement_setup:
-    lea rax, [replacement_lengths]
-    mov r13d, [rax + r14 * 4]
-    imul rax, r14, REPL_BYTES
-    lea r15, [replacement_texts]
-    add r15, rax
-.replacement:
-    test r13d, r13d
-    jz .send
-    movzx eax, word [r15]
-    shl rax, 16
     mov qword [rdi], INPUT_KEYBOARD
-    mov qword [rdi + 8], rax
-    mov dword [rdi + 12], KEYEVENTF_UNICODE
+    mov qword [rdi + 8], VK_CONTROL
     mov qword [rdi + 16], 0
     mov qword [rdi + 24], 0
     mov qword [rdi + 32], 0
     add rdi, INPUT_SIZE
     inc r12d
-    movzx eax, word [r15]
-    shl rax, 16
     mov qword [rdi], INPUT_KEYBOARD
-    mov qword [rdi + 8], rax
-    mov dword [rdi + 12], KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+    mov qword [rdi + 8], 0x56
     mov qword [rdi + 16], 0
     mov qword [rdi + 24], 0
     mov qword [rdi + 32], 0
     add rdi, INPUT_SIZE
     inc r12d
-    add r15, 2
-    dec r13d
-    jmp .replacement
+    mov qword [rdi], INPUT_KEYBOARD
+    mov qword [rdi + 8], 0x56
+    mov dword [rdi + 12], KEYEVENTF_KEYUP
+    mov qword [rdi + 16], 0
+    mov qword [rdi + 24], 0
+    mov qword [rdi + 32], 0
+    add rdi, INPUT_SIZE
+    inc r12d
+    mov qword [rdi], INPUT_KEYBOARD
+    mov qword [rdi + 8], VK_CONTROL
+    mov dword [rdi + 12], KEYEVENTF_KEYUP
+    mov qword [rdi + 16], 0
+    mov qword [rdi + 24], 0
+    mov qword [rdi + 32], 0
+    add rdi, INPUT_SIZE
+    inc r12d
 .send:
     mov dword [is_injecting], 1
     mov ecx, r12d
@@ -1598,6 +2109,10 @@ expand_trigger:
     cmp eax, r12d
     sete al
     movzx eax, al
+    jmp .return
+.failure:
+    xor eax, eax
+.return:
     add rsp, 40
     pop rdi
     pop r15
@@ -1658,7 +2173,7 @@ reset_config:
     mov ecx, CONFIG_SIZE / 8
     rep stosq
     mov dword [config_magic], 0x31475254
-    mov dword [config_version], 1
+    mov dword [config_version], 2
     pop rdi
     ret
 
@@ -1713,12 +2228,20 @@ load_config:
     call CloseHandle
     test r13d, r13d
     jz .invalid
-    cmp dword [bytes_transferred], CONFIG_SIZE
-    jne .invalid
     cmp dword [config_magic], 0x31475254
+    jne .invalid
+    cmp dword [bytes_transferred], CONFIG_SIZE
+    je .version_two
+    cmp dword [bytes_transferred], OLD_CONFIG_SIZE
     jne .invalid
     cmp dword [config_version], 1
     jne .invalid
+    mov dword [config_version], 2
+    jmp .validate_header
+.version_two:
+    cmp dword [config_version], 2
+    jne .invalid
+.validate_header:
     cmp dword [config_count], MAX_TRIGGERS
     ja .invalid
     xor r12d, r12d
@@ -1746,6 +2269,19 @@ load_config:
     add rcx, rax
     cmp word [rcx + rdx * 2], 0
     jne .invalid
+    mov [rbp - 20], edx
+    imul rax, r12, STYLE_BYTES
+    lea rcx, [style_bytes]
+    add rcx, rax
+    xor eax, eax
+.validate_styles:
+    cmp eax, [rbp - 20]
+    jae .styles_valid
+    test byte [rcx + rax], 0xF8
+    jnz .invalid
+    inc eax
+    jmp .validate_styles
+.styles_valid:
     inc r12d
     jmp .validate
 .invalid:
@@ -1765,7 +2301,7 @@ save_config:
     push r13
     sub rsp, 64
     mov dword [config_magic], 0x31475254
-    mov dword [config_version], 1
+    mov dword [config_version], 2
     lea rcx, [temp_path]
     mov edx, GENERIC_WRITE
     xor r8d, r8d

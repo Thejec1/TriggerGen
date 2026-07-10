@@ -14,6 +14,7 @@ the replacement.
 - Background operation through a notification-area icon
 - Global, case-sensitive trigger detection
 - Unicode trigger and replacement text
+- Bold, italic, and underlined replacement text
 - Tray editor for adding, changing, and deleting entries
 - Atomic local persistence under `%APPDATA%\TriggerGen\triggers.dat`
 - Longest matching trigger wins when trigger names overlap
@@ -44,11 +45,17 @@ only invokes the assembler and PE linker.
 1. Run `TriggerGen.exe`. It starts hidden in the Windows notification area.
 2. Right-click its tray icon and choose **Edit triggers**.
 3. Choose **New**, enter a trigger and replacement, then choose **Save**.
+   In the replacement field, select text and press **Ctrl+B**, **Ctrl+I**, or
+   **Ctrl+U** to toggle bold, italic, or underline.
 4. In another application, type the trigger and press Enter.
 5. Use **Delete** to remove the selected entry, or choose **Exit** from the tray
    menu to stop TriggerGen.
 
 Closing the editor hides it without stopping the background process.
+
+Rich-text applications receive the saved formatting through RTF paste.
+Plain-text applications receive the same replacement without formatting.
+Expanding a trigger places that replacement on the Windows clipboard.
 
 ## Windows input limitation
 
