@@ -33,10 +33,11 @@ extern LoadCursorW
 extern SetWindowsHookExW
 extern CallNextHookEx
 extern UnhookWindowsHookEx
-extern GetKeyboardState
 extern ToUnicodeEx
 extern GetKeyboardLayout
 extern GetKeyState
+extern GetForegroundWindow
+extern GetWindowThreadProcessId
 extern SendInput
 extern SendMessageW
 extern GetWindowTextW
@@ -71,8 +72,15 @@ extern Shell_NotifyIconW
 %define WM_TRAY             0x8001
 
 %define WH_KEYBOARD_LL      13
+%define WH_MOUSE_LL         14
 %define WM_KEYDOWN          0x0100
+%define WM_KEYUP            0x0101
 %define WM_SYSKEYDOWN       0x0104
+%define WM_SYSKEYUP         0x0105
+%define WM_LBUTTONDOWN      0x0201
+%define WM_RBUTTONDOWN      0x0204
+%define WM_MBUTTONDOWN      0x0207
+%define WM_XBUTTONDOWN      0x020B
 %define LLKHF_INJECTED      0x10
 
 %define VK_BACK             0x08
@@ -96,6 +104,12 @@ extern Shell_NotifyIconW
 %define VK_RWIN             0x5C
 %define VK_NUMLOCK          0x90
 %define VK_SCROLL           0x91
+%define VK_LSHIFT           0xA0
+%define VK_RSHIFT           0xA1
+%define VK_LCONTROL         0xA2
+%define VK_RCONTROL         0xA3
+%define VK_LMENU            0xA4
+%define VK_RMENU            0xA5
 
 %define WS_CHILD            0x40000000
 %define WS_VISIBLE          0x10000000
@@ -216,6 +230,8 @@ hwnd_list:              resq 1
 hwnd_trigger:           resq 1
 hwnd_replacement:       resq 1
 hook_handle:            resq 1
+mouse_hook_handle:      resq 1
+last_foreground:        resq 1
 taskbar_message:        resd 1
 current_selection:      resd 1
 is_injecting:           resd 1
@@ -226,13 +242,15 @@ wc:                     resb 80
 msg:                    resb 48
 notify_data:            resb 976
 cursor_point:           resb 8
-config_dir:             resw 520
-config_path:            resw 520
-temp_path:              resw 520
+config_dir:             resw 1024
+config_path:            resw 1024
+temp_path:              resw 1024
 typed_buffer:           resw TYPED_CAPACITY
 trigger_temp:           resw MAX_TRIGGER_CHARS + 1
 replacement_temp:       resw MAX_REPL_CHARS + 1
 input_buffer:           resb MAX_INPUTS * INPUT_SIZE
+key_state:              resb 256
+config_backup:          resb CONFIG_SIZE
 
 section .text
 
@@ -253,6 +271,8 @@ WinMainCRTStartup:
     lea r8, [mutex_name]
     call CreateMutexW
     mov [hmutex], rax
+    test rax, rax
+    jz .fatal_exit
     call GetLastError
     cmp eax, 183
     jne .not_running
@@ -277,6 +297,7 @@ WinMainCRTStartup:
 .not_running:
     call init_paths
     call load_config
+    call initialize_key_state
     mov dword [current_selection], -1
 
     lea rcx, [taskbar_msg_name]
@@ -314,8 +335,8 @@ WinMainCRTStartup:
     lea rdx, [class_name]
     lea r8, [window_title]
     mov r9d, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
-    mov qword [rsp + 32], CW_USEDEFAULT
-    mov qword [rsp + 40], CW_USEDEFAULT
+    mov dword [rsp + 32], CW_USEDEFAULT
+    mov dword [rsp + 40], CW_USEDEFAULT
     mov qword [rsp + 48], 650
     mov qword [rsp + 56], 410
     mov qword [rsp + 64], 0
@@ -337,8 +358,18 @@ WinMainCRTStartup:
     call SetWindowsHookExW
     mov [hook_handle], rax
     test rax, rax
+    jz .hook_failed
+
+    mov ecx, WH_MOUSE_LL
+    lea rdx, [mouse_proc]
+    mov r8, [hinstance]
+    xor r9d, r9d
+    call SetWindowsHookExW
+    mov [mouse_hook_handle], rax
+    test rax, rax
     jnz .message_loop
 
+.hook_failed:
     xor ecx, ecx
     lea rdx, [hook_error]
     lea r8, [error_title]
@@ -361,6 +392,11 @@ WinMainCRTStartup:
     jmp .message_loop
 
 .cleanup:
+    mov rcx, [mouse_hook_handle]
+    test rcx, rcx
+    jz .no_mouse_unhook
+    call UnhookWindowsHookEx
+.no_mouse_unhook:
     mov rcx, [hook_handle]
     test rcx, rcx
     jz .no_unhook
@@ -637,7 +673,6 @@ show_editor:
     push rbp
     mov rbp, rsp
     sub rsp, 32
-    call refresh_list
     mov rcx, [hwnd_main]
     mov edx, SW_SHOW
     call ShowWindow
@@ -743,6 +778,8 @@ save_entry:
     push r13
     push r14
     push r15
+    push rsi
+    push rdi
     sub rsp, 32
 
     mov rcx, [hwnd_trigger]
@@ -771,6 +808,7 @@ save_entry:
     jmp .done
 
 .not_duplicate:
+    call backup_config
     mov r12d, [current_selection]
     cmp r12d, 0
     jl .add_new
@@ -795,6 +833,11 @@ save_entry:
     imul rax, r12, TRIGGER_BYTES
     lea rdi, [trigger_texts]
     add rdi, rax
+    mov r15, rdi
+    xor eax, eax
+    mov ecx, MAX_TRIGGER_CHARS + 1
+    rep stosw
+    mov rdi, r15
     lea rsi, [trigger_temp]
     mov ecx, r13d
     inc ecx
@@ -803,6 +846,11 @@ save_entry:
     imul rax, r12, REPL_BYTES
     lea rdi, [replacement_texts]
     add rdi, rax
+    mov r15, rdi
+    xor eax, eax
+    mov ecx, MAX_REPL_CHARS + 1
+    rep stosw
+    mov rdi, r15
     lea rsi, [replacement_temp]
     mov ecx, r14d
     inc ecx
@@ -811,8 +859,11 @@ save_entry:
     call save_config
     test eax, eax
     jnz .refresh
+    call restore_config
     lea rcx, [save_error]
     call show_warning
+    call refresh_list
+    jmp .done
 .refresh:
     call refresh_list
     mov [current_selection], r12d
@@ -824,6 +875,8 @@ save_entry:
     call load_selected
 .done:
     add rsp, 32
+    pop rdi
+    pop rsi
     pop r15
     pop r14
     pop r13
@@ -889,6 +942,7 @@ delete_entry:
     jl .done
     cmp r12d, [config_count]
     jae .done
+    call backup_config
     mov r13d, r12d
 .shift:
     mov eax, [config_count]
@@ -928,14 +982,22 @@ delete_entry:
     lea rdx, [replacement_lengths]
     mov dword [rdx + rax * 4], 0
     imul rdx, rax, TRIGGER_BYTES
-    lea rcx, [trigger_texts]
-    mov word [rcx + rdx], 0
+    lea rdi, [trigger_texts]
+    add rdi, rdx
+    xor eax, eax
+    mov ecx, MAX_TRIGGER_CHARS + 1
+    rep stosw
+    mov eax, [config_count]
     imul rdx, rax, REPL_BYTES
-    lea rcx, [replacement_texts]
-    mov word [rcx + rdx], 0
+    lea rdi, [replacement_texts]
+    add rdi, rdx
+    xor eax, eax
+    mov ecx, MAX_REPL_CHARS + 1
+    rep stosw
     call save_config
     test eax, eax
     jnz .refresh
+    call restore_config
     lea rcx, [save_error]
     call show_warning
 .refresh:
@@ -1064,6 +1126,132 @@ show_tray_menu:
 ; ---------------------------------------------------------------------------
 ; Keyboard hook, suffix matching, and Unicode injection
 ; ---------------------------------------------------------------------------
+mouse_proc:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 64
+    mov [rbp - 8], rcx
+    mov [rbp - 16], rdx
+    mov [rbp - 24], r8
+    test ecx, ecx
+    js .next
+    cmp edx, WM_LBUTTONDOWN
+    je .reset
+    cmp edx, WM_RBUTTONDOWN
+    je .reset
+    cmp edx, WM_MBUTTONDOWN
+    je .reset
+    cmp edx, WM_XBUTTONDOWN
+    jne .next
+.reset:
+    mov dword [typed_length], 0
+.next:
+    xor ecx, ecx
+    mov rdx, [rbp - 8]
+    mov r8, [rbp - 16]
+    mov r9, [rbp - 24]
+    call CallNextHookEx
+    leave
+    ret
+
+initialize_key_state:
+    push rbp
+    mov rbp, rsp
+    push rdi
+    sub rsp, 40
+    lea rdi, [key_state]
+    xor eax, eax
+    mov ecx, 32
+    rep stosq
+    mov ecx, VK_CAPITAL
+    call GetKeyState
+    and al, 1
+    mov [key_state + VK_CAPITAL], al
+    mov ecx, VK_NUMLOCK
+    call GetKeyState
+    and al, 1
+    mov [key_state + VK_NUMLOCK], al
+    mov ecx, VK_SCROLL
+    call GetKeyState
+    and al, 1
+    mov [key_state + VK_SCROLL], al
+    add rsp, 40
+    pop rdi
+    pop rbp
+    ret
+
+; ecx = virtual key code
+update_key_down:
+    cmp ecx, 255
+    ja .done
+    lea rdx, [key_state]
+    mov al, [rdx + rcx]
+    or byte [rdx + rcx], 0x80
+    test al, 0x80
+    jnz sync_modifier_state
+    cmp ecx, VK_CAPITAL
+    je .toggle
+    cmp ecx, VK_NUMLOCK
+    je .toggle
+    cmp ecx, VK_SCROLL
+    jne sync_modifier_state
+.toggle:
+    xor byte [rdx + rcx], 1
+    jmp sync_modifier_state
+.done:
+    ret
+
+; ecx = virtual key code
+update_key_up:
+    cmp ecx, 255
+    ja .done
+    lea rdx, [key_state]
+    and byte [rdx + rcx], 0x7F
+    jmp sync_modifier_state
+.done:
+    ret
+
+; Recompute generic modifier state after a left/right modifier event.
+sync_modifier_state:
+    cmp ecx, VK_LSHIFT
+    jb .done
+    cmp ecx, VK_RSHIFT
+    jbe .shift
+    cmp ecx, VK_LCONTROL
+    jb .done
+    cmp ecx, VK_RCONTROL
+    jbe .control
+    cmp ecx, VK_LMENU
+    jb .done
+    cmp ecx, VK_RMENU
+    jbe .menu
+.done:
+    ret
+.shift:
+    and byte [key_state + VK_SHIFT], 0x7F
+    mov al, [key_state + VK_LSHIFT]
+    or al, [key_state + VK_RSHIFT]
+    test al, 0x80
+    jz .done
+    or byte [key_state + VK_SHIFT], 0x80
+    ret
+.control:
+    and byte [key_state + VK_CONTROL], 0x7F
+    mov al, [key_state + VK_LCONTROL]
+    or al, [key_state + VK_RCONTROL]
+    test al, 0x80
+    jz .done
+    or byte [key_state + VK_CONTROL], 0x80
+    ret
+.menu:
+    and byte [key_state + VK_MENU], 0x7F
+    mov al, [key_state + VK_LMENU]
+    or al, [key_state + VK_RMENU]
+    test al, 0x80
+    jz .done
+    or byte [key_state + VK_MENU], 0x80
+    ret
+
 keyboard_proc:
     push rbp
     mov rbp, rsp
@@ -1074,18 +1262,46 @@ keyboard_proc:
     test ecx, ecx
     js .next
     cmp edx, WM_KEYDOWN
-    je .keydown
+    je .key_down_event
     cmp edx, WM_SYSKEYDOWN
+    je .key_down_event
+    cmp edx, WM_KEYUP
+    je .key_up_event
+    cmp edx, WM_SYSKEYUP
     jne .next
-.keydown:
+.key_up_event:
+    mov dword [rbp - 48], 0
+    jmp .keyboard_event
+.key_down_event:
+    mov dword [rbp - 48], 1
+.keyboard_event:
     cmp dword [is_injecting], 0
     jne .next
     mov rax, [rbp - 24]
     test dword [rax + 8], LLKHF_INJECTED
-    jnz .next
+    jz .not_external_input
+    mov dword [typed_length], 0
+    jmp .next
+.not_external_input:
+    mov rax, [rbp - 24]
     mov eax, [rax]
     mov [rbp - 32], eax
-
+    mov ecx, eax
+    cmp dword [rbp - 48], 0
+    jne .update_down
+    call update_key_up
+    jmp .next
+.update_down:
+    call update_key_down
+    call GetForegroundWindow
+    cmp rax, [hwnd_main]
+    je .reset_next
+    cmp rax, [last_foreground]
+    je .same_foreground
+    mov [last_foreground], rax
+    mov dword [typed_length], 0
+.same_foreground:
+    mov eax, [rbp - 32]
     cmp eax, VK_RETURN
     jne .not_enter
     call find_matching_trigger
@@ -1093,6 +1309,8 @@ keyboard_proc:
     je .enter_no_match
     mov ecx, eax
     call expand_trigger
+    test eax, eax
+    jz .enter_no_match
     mov dword [typed_length], 0
     mov eax, 1
     jmp .return
@@ -1121,6 +1339,11 @@ keyboard_proc:
     je .next
     cmp eax, VK_SCROLL
     je .next
+    cmp eax, VK_LSHIFT
+    jb .check_windows_keys
+    cmp eax, VK_RMENU
+    jbe .next
+.check_windows_keys:
     cmp eax, VK_LWIN
     je .reset_next
     cmp eax, VK_RWIN
@@ -1137,30 +1360,29 @@ keyboard_proc:
     cmp eax, VK_DELETE
     je .reset_next
 
-    mov ecx, VK_CONTROL
-    call GetKeyState
-    test ax, 0x8000
+    test byte [key_state + VK_RMENU], 0x80
+    jnz .translate
+    test byte [key_state + VK_CONTROL], 0x80
     jnz .reset_next
-    mov ecx, VK_MENU
-    call GetKeyState
-    test ax, 0x8000
+    test byte [key_state + VK_MENU], 0x80
     jnz .reset_next
 
-    lea rcx, [rbp - 320]
-    call GetKeyboardState
-    test eax, eax
-    jz .next
-    xor ecx, ecx
+.translate:
+    call GetForegroundWindow
+    mov rcx, rax
+    xor edx, edx
+    call GetWindowThreadProcessId
+    mov ecx, eax
     call GetKeyboardLayout
     mov [rbp - 40], rax
     mov eax, [rbp - 32]
     mov rcx, [rbp - 24]
     mov edx, [rcx + 4]
     mov ecx, eax
-    lea r8, [rbp - 320]
+    lea r8, [key_state]
     lea r9, [rbp - 64]
     mov qword [rsp + 32], 4
-    mov qword [rsp + 40], 0
+    mov qword [rsp + 40], 4
     mov rax, [rbp - 40]
     mov [rsp + 48], rax
     call ToUnicodeEx
@@ -1282,6 +1504,36 @@ expand_trigger:
     lea rdi, [input_buffer]
     lea rax, [trigger_lengths]
     mov r13d, [rax + r14 * 4]
+    imul rax, r14, TRIGGER_BYTES
+    lea r15, [trigger_texts]
+    add r15, rax
+    xor r11d, r11d
+.count_backspaces:
+    test r13d, r13d
+    jz .backspace_counted
+    movzx eax, word [r15]
+    cmp eax, 0xD800
+    jb .single_code_unit
+    cmp eax, 0xDBFF
+    ja .single_code_unit
+    cmp r13d, 1
+    jbe .single_code_unit
+    movzx eax, word [r15 + 2]
+    cmp eax, 0xDC00
+    jb .single_code_unit
+    cmp eax, 0xDFFF
+    ja .single_code_unit
+    add r15, 4
+    sub r13d, 2
+    inc r11d
+    jmp .count_backspaces
+.single_code_unit:
+    add r15, 2
+    dec r13d
+    inc r11d
+    jmp .count_backspaces
+.backspace_counted:
+    mov r13d, r11d
 
 .backspaces:
     test r13d, r13d
@@ -1343,6 +1595,9 @@ expand_trigger:
     mov r8d, INPUT_SIZE
     call SendInput
     mov dword [is_injecting], 0
+    cmp eax, r12d
+    sete al
+    movzx eax, al
     add rsp, 40
     pop rdi
     pop r15
@@ -1361,11 +1616,11 @@ init_paths:
     sub rsp, 32
     lea rcx, [appdata_name]
     lea rdx, [config_dir]
-    mov r8d, 500
+    mov r8d, 980
     call GetEnvironmentVariableW
     test eax, eax
     jz .fallback
-    cmp eax, 500
+    cmp eax, 980
     jae .fallback
     jmp .append_dir
 .fallback:
@@ -1405,6 +1660,28 @@ reset_config:
     mov dword [config_magic], 0x31475254
     mov dword [config_version], 1
     pop rdi
+    ret
+
+backup_config:
+    push rsi
+    push rdi
+    lea rsi, [config_blob]
+    lea rdi, [config_backup]
+    mov ecx, CONFIG_SIZE / 8
+    rep movsq
+    pop rdi
+    pop rsi
+    ret
+
+restore_config:
+    push rsi
+    push rdi
+    lea rsi, [config_backup]
+    lea rdi, [config_blob]
+    mov ecx, CONFIG_SIZE / 8
+    rep movsq
+    pop rdi
+    pop rsi
     ret
 
 load_config:
@@ -1454,9 +1731,21 @@ load_config:
     jz .invalid
     cmp eax, MAX_TRIGGER_CHARS
     ja .invalid
+    mov edx, eax
+    imul rax, r12, TRIGGER_BYTES
+    lea rcx, [trigger_texts]
+    add rcx, rax
+    cmp word [rcx + rdx * 2], 0
+    jne .invalid
     lea rax, [replacement_lengths]
-    cmp dword [rax + r12 * 4], MAX_REPL_CHARS
+    mov edx, [rax + r12 * 4]
+    cmp edx, MAX_REPL_CHARS
     ja .invalid
+    imul rax, r12, REPL_BYTES
+    lea rcx, [replacement_texts]
+    add rcx, rax
+    cmp word [rcx + rdx * 2], 0
+    jne .invalid
     inc r12d
     jmp .validate
 .invalid:
